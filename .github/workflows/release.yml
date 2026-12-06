@@ -73,12 +73,12 @@ jobs:
         run: |
           python -c "from PIL import Image; img = Image.open('download-icon.png'); img.save('download-icon.ico', format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])"
 
-      - name: Build CLI Executable
+      - name: Build TUI Executable
         shell: bash
         run: |
           pyinstaller --onefile --clean \
-            --name "aparat-dl-${{ matrix.platform_name }}" \
-            cli.py
+            --name "aparat-tui-${{ matrix.platform_name }}" \
+            tui.py
 
       - name: Build GUI Executable (Windows)
         if: runner.os == 'Windows'
@@ -117,7 +117,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p staging
-          cp dist/aparat-dl-${{ matrix.platform_name }}${{ matrix.ext }} staging/
+          cp dist/aparat-tui-${{ matrix.platform_name }}${{ matrix.ext }} staging/
           if [ -f "dist/aparat-gui-${{ matrix.platform_name }}${{ matrix.ext }}" ]; then
             cp dist/aparat-gui-${{ matrix.platform_name }}${{ matrix.ext }} staging/
           fi

@@ -51,4 +51,3 @@ Downloads/
 *.txt
 !*requirements*.txt
 !requirements.txt
-!cli_requirements.txt

@@ -1,11 +1,11 @@
-"""Modern PyQt5 Graphical Interface for Aparat Downloader v1.0.0.
+"""Modern PyQt5 Graphical Interface for Aparat Downloader v2.0.0.
 
 Provides an RTL Persian interface with Fusion style, card-based layout,
 dynamic quality detection, dual progress bars, and background worker threads.
 Author: Ali Bakhtiari
 """
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 import os
 import platform

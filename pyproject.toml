@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aparat-playlist-downloader"
-version = "1.0.0"
-description = "A modern CLI & GUI downloader for Aparat videos and playlists"
+version = "2.0.0"
+description = "A modern TUI & GUI downloader for Aparat videos and playlists"
 readme = "README.md"
 requires-python = ">=3.8"
 license = {text = "MIT"}
@@ -18,11 +18,11 @@ dependencies = [
 ]
 
 [project.scripts]
-aparat-dl = "cli:main"
+aparat-tui = "tui:main"
 aparat-gui = "gui:main"
 
 [tool.setuptools]
-py-modules = ["core", "cli", "gui"]
+py-modules = ["core", "tui", "gui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

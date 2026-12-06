@@ -1,4 +1,4 @@
-"""Core engine for Aparat Playlist & Video Downloader v1.0.0.
+"""Core engine for Aparat Playlist & Video Downloader v2.0.0.
 
 Provides input parsing, metadata fetching, concurrent quality resolution,
 smart quality selection with fallback, streaming downloads with progress callbacks,
@@ -7,18 +7,21 @@ and link export for external download managers.
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 import concurrent.futures
 import html
 import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -26,20 +29,31 @@ DEFAULT_USER_AGENT = (
 )
 CHUNK_SIZE = 65536  # 64 KB chunks for streaming download
 
+# Pre-compiled patterns (parsing happens once per input, but quality resolution
+# and filename sanitization run once per video in a playlist).
+_ILLEGAL_RE = re.compile(r'[\\/:*?"<>|]')
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HEIGHT_RE = re.compile(r"(\d+)")
+_VIDEO_PATH_RE = re.compile(r"/v/([a-zA-Z0-9_-]+)")
+_PLAYLIST_PATH_RE = re.compile(r"/playlist/([a-zA-Z0-9_-]+)")
+_RAW_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,30}$")
+
 
 class CancellationToken:
-    """Thread-safe cancellation token for cooperative task cancellation."""
+    """Thread-safe cancellation token backed by an Event."""
+
+    __slots__ = ("_event",)
 
     def __init__(self) -> None:
-        self._cancelled = False
+        self._event = threading.Event()
 
     def cancel(self) -> None:
         """Signal cancellation."""
-        self._cancelled = True
+        self._event.set()
 
     def is_cancelled(self) -> bool:
         """Check if cancellation has been requested."""
-        return self._cancelled
+        return self._event.is_set()
 
 
 def sanitize_filename(name: str) -> str:
@@ -56,10 +70,10 @@ def sanitize_filename(name: str) -> str:
     cleaned = html.unescape(name)
 
     # Remove Windows & POSIX illegal filename characters
-    cleaned = re.sub(r'[\\/:*?"<>|]', "", cleaned)
+    cleaned = _ILLEGAL_RE.sub("", cleaned)
 
     # Remove non-printable control characters
-    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+    cleaned = _CONTROL_RE.sub("", cleaned)
 
     # Strip leading/trailing dots and whitespace
     cleaned = cleaned.strip(" .")
@@ -121,12 +135,12 @@ def parse_aparat_input(input_str: str) -> Tuple[str, str]:
         path = parsed.path
 
         # Check for video URL pattern first (/v/{hash})
-        video_match = re.search(r"/v/([a-zA-Z0-9_-]+)", path)
+        video_match = _VIDEO_PATH_RE.search(path)
         if video_match:
             return "video", video_match.group(1)
 
         # Check for playlist URL pattern (/playlist/{id})
-        playlist_match = re.search(r"/playlist/([a-zA-Z0-9_-]+)", path)
+        playlist_match = _PLAYLIST_PATH_RE.search(path)
         if playlist_match:
             return "playlist", playlist_match.group(1)
 
@@ -138,7 +152,7 @@ def parse_aparat_input(input_str: str) -> Tuple[str, str]:
         return "playlist", cleaned
 
     # Aparat video hashes are alphanumeric strings (e.g. 'nbl9l8o')
-    if re.match(r"^[a-zA-Z0-9_-]{4,30}$", cleaned):
+    if _RAW_ID_RE.match(cleaned):
         return "video", cleaned
 
     raise ValueError(f"Invalid Aparat input: '{input_str}'")
@@ -148,13 +162,13 @@ def _parse_quality_height(profile_str: Optional[str]) -> int:
     """Extract numeric resolution height from profile string (e.g. '720p' -> 720)."""
     if not profile_str:
         return 0
-    match = re.search(r"(\d+)", str(profile_str))
+    match = _HEIGHT_RE.search(str(profile_str))
     return int(match.group(1)) if match else 0
 
 
 def get_available_qualities(videos: List[Dict[str, Any]]) -> List[str]:
     """Return unique qualities found across all videos sorted descending by resolution."""
-    found: set[str] = set()
+    found: Set[str] = set()
     for video in videos:
         for q in video.get("qualities", []):
             profile = q.get("profile")
@@ -245,7 +259,22 @@ class AparatClient:
     def __init__(self, session: Optional[requests.Session] = None) -> None:
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+        # Transient API/CDN failures are retried automatically, with backoff.
+        retry = Retry(
+            total=3,
+            connect=3,
+            read=2,
+            backoff_factor=0.4,
+            status_forcelist=(429, 500, 502, 503, 504),
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
         self.logger = logging.getLogger("AparatClient")
+
+    def close(self) -> None:
+        """Release pooled HTTP connections."""
+        self.session.close()
 
     def _extract_next_url(self, data: Dict[str, Any]) -> Optional[str]:
         """Extract pagination next URL from Aparat JSON-API response."""
@@ -306,7 +335,7 @@ class AparatClient:
         videos: List[Dict[str, Any]] = []
         title = f"Playlist {playlist_id}"
         channel_name = ""
-        seen_uids: set[str] = set()
+        seen_uids: Set[str] = set()
 
         while api_url:
             if not api_url.startswith("http"):
@@ -465,16 +494,38 @@ class AparatClient:
         max_workers: int = 5,
         progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetch download qualities for all videos concurrently using ThreadPoolExecutor."""
+        """Fetch download qualities for all videos concurrently using ThreadPoolExecutor.
+
+        Videos that already carry quality data, and videos sharing a UID, are
+        skipped so a playlist never issues duplicate API requests.
+        """
         total = len(videos)
         if total == 0:
             return videos
 
+        pending: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for video in videos:
+            if video.get("qualities"):
+                continue
+            uid = video.get("uid")
+            if uid and uid in seen:
+                continue
+            if uid:
+                seen.add(uid)
+            pending.append(video)
+
+        if not pending:
+            if progress_cb:
+                progress_cb(total, total)
+            return videos
+
         completed = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        workers = max(1, min(max_workers, len(pending)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
             future_to_video = {
                 executor.submit(self._fetch_qualities_for_single_video, video): video
-                for video in videos
+                for video in pending
             }
             for future in concurrent.futures.as_completed(future_to_video):
                 completed += 1
@@ -486,6 +537,8 @@ class AparatClient:
                 if progress_cb:
                     progress_cb(completed, total)
 
+        if progress_cb and completed < total:
+            progress_cb(total, total)
         return videos
 
     def download_video(
@@ -515,32 +568,43 @@ class AparatClient:
         except (ValueError, TypeError):
             total_bytes = 0
         bytes_downloaded = 0
+        last_reported = 0
         start_time = time.monotonic()
         last_time = start_time
         last_bytes = 0
         speed = 0.0
 
-        with open(output_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
-                if cancel_token and cancel_token.is_cancelled():
-                    return False
+        try:
+            with open(output_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
+                    if cancel_token and cancel_token.is_cancelled():
+                        return False
 
-                if chunk:
-                    f.write(chunk)
-                    bytes_downloaded += len(chunk)
-                    now = time.monotonic()
-                    dt = now - last_time
+                    if chunk:
+                        f.write(chunk)
+                        bytes_downloaded += len(chunk)
+                        now = time.monotonic()
+                        dt = now - last_time
 
-                    if dt >= 0.2:  # Update speed metric every 200ms
-                        speed = (bytes_downloaded - last_bytes) / dt
-                        last_time = now
-                        last_bytes = bytes_downloaded
+                        if dt >= 0.2:  # Update speed metric every 200ms
+                            speed = (bytes_downloaded - last_bytes) / dt
+                            last_time = now
+                            last_bytes = bytes_downloaded
 
-                    if progress_callback:
-                        progress_callback(bytes_downloaded, total_bytes, speed)
+                        if progress_callback:
+                            progress_callback(bytes_downloaded, total_bytes, speed)
+                            last_reported = bytes_downloaded
+        finally:
+            # Return the pooled connection as soon as the stream is done.
+            resp.close()
 
-        # Final 100% callback invocation
-        if progress_callback and total_bytes > 0:
+        # Final 100% callback, skipped when the last chunk already reported it.
+        if (
+            progress_callback
+            and total_bytes > 0
+            and bytes_downloaded > 0
+            and bytes_downloaded > last_reported
+        ):
             elapsed = time.monotonic() - start_time
             final_speed = bytes_downloaded / elapsed if elapsed > 0 else 0.0
             progress_callback(bytes_downloaded, total_bytes, final_speed)
